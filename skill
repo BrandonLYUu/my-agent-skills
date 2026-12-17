@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""本地 Skill 管理。仅修改指向本仓库的链接。"""
+import argparse, os, re, subprocess
+from pathlib import Path
+root = Path(__file__).resolve().parent
+home = Path.home()
+dest = home/'.agents/skills'
+legacy = home/'.codex/skills'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('action',choices='list search new enable disable profile doctor update'.split(),nargs='?',default='list')
+parser.add_argument('name',nargs='?',default='')
+parser.add_argument('--dry-run',action='store_true',help='预览链接变化')
+args = parser.parse_args()
+cmd, arg = args.action, args.name
+if cmd in ('new','enable','disable','profile') and not re.fullmatch('[a-z0-9][a-z0-9-]{0,63}',arg):
+    parser.error('请指定小写英文、数字或短横线组成的名称')
+def meta(d):
+    text = (d/'SKILL.md').read_text().split('---',2)
+    if len(text)!=3 or text[0].strip():
+        raise SystemExit(f'缺少元数据 {d}')
+    def field(k):
+        m = re.search('^'+k+r':[ \t]*(.+)$',text[1],re.M)
+        if not m: raise SystemExit(f'{d} 缺少 {k}')
+        return m[1].strip().strip("\u0022'")
+    return field('name'),field('description')
+def owned(link,src):
+    return link.is_symlink() and os.readlink(link)==str(src)
+items={}
+for group in ['personal','customized','imported','workflows','upstream']:
+    for f in sorted((root/group).glob('*/SKILL.md')):
+        d=f.parent
+        n,desc=meta(d)
+        if n in items or not re.fullmatch('[a-z0-9][a-z0-9-]{0,63}',n):
+            raise SystemExit('名称冲突或格式错误 '+n)
+        items[n]=(d,desc)
+external={}
+for base in (legacy,dest):
+    for d in base.glob('*'):
+        if d.name.startswith('.'): continue
+        if d.is_symlink() and not d.exists():
+            raise SystemExit(f'断链 {d}')
+        if (d/'SKILL.md').is_file():
+            n,_=meta(d)
+            if n in items and d==dest/n and owned(d,items[n][0]): continue
+            if n in items or n in external: raise SystemExit('重名 '+str(d))
+            external[n]=d
+active={n for n,(d,_) in items.items() if owned(dest/n,d)}
+if cmd in ('list','search'):
+    for n,(d,desc) in sorted(items.items()):
+        if cmd=='search' and arg.lower() not in (n+' '+desc).lower(): continue
+        policy=d/'agents/openai.yaml'
+        manual=policy.exists() and re.search(r'allow_implicit_invocation:\s*false',policy.read_text())
+        print('已链接' if n in active else '未链接','手动' if manual else '可自动', '$'+n,d.relative_to(root),desc if cmd=='search' else '')
+elif cmd=='doctor':
+    for p in (root/'profiles').glob('*.txt'):
+        missing=set(p.read_text().split())-items.keys()
+        if missing: print(f'{p} 未知名称 {missing}')
+    print(f'已链接 {len(active)}/{len(items)}，外部目录 {len(external)}，未发现断链或重名')
+elif cmd=='new':
+    if arg in items or arg in external: parser.error('名称已存在')
+    d=root/'personal'/arg
+    if not args.dry_run:
+        d.mkdir()
+        (d/'agents').mkdir()
+        (d/'agents/openai.yaml').write_text('policy:\n  allow_implicit_invocation: false\n')
+        (d/'SKILL.md').write_text(f'---\nname: {arg}\ndescription: 请填写适用场景及边界\n---\n\n## 输入\n\n## 步骤\n\n## 验收条件\n')
+    print(d/'SKILL.md')
+elif cmd=='update':
+    repos=list((root/'upstream').glob('*/.git'))
+    if not repos: print('暂无已绑定的上游。跳过本地快照。')
+    for git in repos:
+        print(git.parent)
+        if not args.dry_run:
+            subprocess.run(['git','fetch','origin'],cwd=git.parent,check=True)
+            subprocess.run(['git','log','--oneline','HEAD..@{u}'],cwd=git.parent,check=True)
+else:
+    if cmd=='profile':
+        p=root/'profiles'/(arg+'.txt')
+        if not p.exists(): parser.error('找不到清单')
+        requested=set(p.read_text().split())
+        target=requested.intersection(items)
+        if requested-target: print("跳过未安装项", sorted(requested-target))
+        if not target: parser.error("场景内没有已安装的 Skill，保持现状")
+    else:
+        if arg not in items: parser.error('未知或外部管理的 Skill')
+        target=active|{arg} if cmd=='enable' else active-{arg}
+    if target-items.keys(): parser.error('清单含未知名称')
+    changes=sorted(target-active)+sorted(active-target)
+    for n in target-active:
+        if os.path.lexists(dest/n): raise SystemExit(f'路径已占用 {dest/n}')
+    if not args.dry_run: dest.mkdir(parents=True,exist_ok=True)
+    done=[]
+    try:
+        for n in changes:
+            link=dest/n
+            src=items[n][0]
+            print('+' if n in target else '-',n)
+            if args.dry_run: continue
+            if n in target: link.symlink_to(src)
+            elif owned(link,src): link.unlink()
+            else: raise SystemExit(f'路径已变化 {link}')
+            done.append(n)
+    except BaseException:
+        for n in reversed(done):
+            link=dest/n
+            if n in active: link.symlink_to(items[n][0])
+            elif owned(link,items[n][0]): link.unlink()
+        raise

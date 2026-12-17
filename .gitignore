@@ -1,0 +1,9 @@
+.DS_Store
+/imported/*
+!/imported/.gitkeep
+/personal/*
+!/personal/.gitkeep
+/customized/*
+!/customized/.gitkeep
+/upstream/*
+!/upstream/.gitkeep
